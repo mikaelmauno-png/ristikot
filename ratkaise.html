@@ -1,0 +1,406 @@
+<!DOCTYPE html>
+<html lang="fi">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Ristikko</title>
+<!--
+  Ratkaisusivu nuolisanaristikoille.
+  Ristikko kulkee kokonaan linkin #-osassa (pakattuna), joten sivu ei tarvitse
+  palvelinta eikä tietokantaa: sama linkki toimii kaikille, joille se jaetaan.
+  Linkin #-osaa selain ei lähetä palvelimelle, joten GitHub ei näe ristikkoa.
+  Ratkojan omat kirjaimet tallentuvat vain hänen omaan selaimeensa.
+-->
+<style>
+/* Barlow Condensed (SIL OFL) – sama kapea fontti kuin PDF:ssä */
+@font-face{font-family:"Barlow Condensed";src:url(fonts/BarlowCondensed-Medium.ttf) format("truetype");font-weight:500;font-display:swap}
+:root{color-scheme:light dark;
+  --bg:light-dark(#f4f1ea,#17191d);       /* sivun tausta */
+  --ink:light-dark(#16181d,#eceae4);      /* teksti */
+  --mute:light-dark(#5d6068,#a3a6ad);     /* himmeä teksti */
+  --panel:light-dark(#ffffff,#22252b);    /* painikkeet */
+  --line:light-dark(#d9d5cb,#3a3e46);     /* reunaviivat */
+  --hl:#ffe27a;                           /* valitun sanan korostus */
+  --sel:#ffb703;                          /* valittu ruutu */
+  --bad:#d62828;                          /* väärä kirjain */
+  --clue:#e4e0d5;                         /* vihjeruutu (ruudukko on aina "paperia") */
+}
+*{box-sizing:border-box}
+body{margin:0;background:var(--bg);color:var(--ink);font:16px/1.45 system-ui,sans-serif}
+header{padding:12px 16px 4px;max-width:1200px;margin:0 auto}
+h1{font-size:1.3rem;margin:0}
+.mute{color:var(--mute)}
+/* Nykyinen vihje näkyy ruudukon yllä, hyödyllinen puhelimessa jossa ruudut ovat pieniä */
+#current{position:sticky;top:0;z-index:5;background:var(--bg);padding:8px 16px;min-height:2.6em;
+  max-width:1200px;margin:0 auto;font-weight:600;border-bottom:1px solid var(--line)}
+#wrap{overflow:auto;padding:12px 16px;max-width:100%}
+#grid{display:grid;gap:1px;background:#16181d;border:2px solid #16181d;width:max-content;margin:0 auto;position:relative;
+  user-select:none;-webkit-user-select:none;touch-action:manipulation}
+.cell{width:var(--cs);height:var(--cs);background:#fff;position:relative;color:#16181d;overflow:hidden}
+.cell.L{cursor:pointer}
+.cell.C{background:var(--clue);display:flex;flex-direction:column}
+.cell.B{background:#8a8d94}
+.cell.X{background:#000}
+.cell.hl{background:var(--hl)}
+.cell.C.hl{background:#f3d77a}
+.cell.sel{box-shadow:inset 0 0 0 3px var(--sel)}
+.cell.bad .ch{color:var(--bad)}
+.cell.bad::after{content:"";position:absolute;left:10%;right:10%;top:50%;height:2px;background:var(--bad);transform:rotate(-35deg)}
+.cell.shown .ch{color:#2a6fdb}
+.ch{position:absolute;inset:0;display:grid;place-items:center;font-weight:700;font-size:calc(var(--cs) * .6)}
+/* Vihjeteksti: kapea fontti, tavutus piilotavuviivoilla */
+.q{flex:1;display:flex;align-items:center;justify-content:center;text-align:center;padding:1px 2px;
+  font-family:"Barlow Condensed",system-ui,sans-serif;font-weight:500;line-height:1.05;overflow:hidden;hyphens:manual}
+.q + .q{border-top:1px solid #16181d}
+.arr{position:absolute;inset:0;width:100%;height:100%;pointer-events:none}
+.foldline{position:absolute;top:0;bottom:0;border-left:2px dashed #16181d;pointer-events:none}
+.bar{display:flex;flex-wrap:wrap;gap:8px;justify-content:center;padding:8px 16px 24px}
+button{font:inherit;font-weight:600;min-height:44px;padding:0 16px;border-radius:8px;border:1px solid var(--line);background:var(--panel);color:var(--ink);cursor:pointer}
+button:hover{border-color:var(--ink)}
+button.warn{border-color:var(--bad);color:var(--bad)}
+#msg{text-align:center;min-height:1.5em;padding:0 16px;font-weight:600}
+#msg.ok{color:#2a8a3e}
+/* Piilotettu tekstikenttä: puhelimen näppäimistö aukeaa sen kautta */
+#kbd{position:fixed;left:-1000px;top:0;width:10px;height:10px;opacity:0}
+.empty{max-width:640px;margin:40px auto;padding:0 16px}
+</style>
+</head>
+<body>
+<header>
+  <h1 id="title">Ristikko</h1>
+  <p class="mute" id="help">Napauta ruutua ja kirjoita. Toinen napautus samaan ruutuun vaihtaa suunnan.</p>
+</header>
+<div id="current" aria-live="polite"></div>
+<div id="wrap"><div id="grid" role="grid"></div></div>
+<p id="msg" aria-live="polite"></p>
+<div class="bar">
+  <button type="button" id="bcheck">Tarkista</button>
+  <button type="button" id="bword">Näytä sana</button>
+  <button type="button" id="breveal" class="warn">Näytä ratkaisu</button>
+  <button type="button" id="bclear">Tyhjennä</button>
+</div>
+<input id="kbd" type="text" autocomplete="off" autocorrect="off" autocapitalize="characters" spellcheck="false" aria-label="Kirjain">
+
+<script>
+'use strict';
+const $ = s => document.querySelector(s);
+
+// ---------- 1. Linkin purku ----------
+// Linkin muoto: ratkaise.html#1.<base64url>  (1 = muodon versio)
+// Sisältö on JSON, pakattu deflate-raw-menetelmällä:
+//   { n: nimi, w: sarakkeet, h: rivit, s: aukeama?,
+//     t: ruutujen tyypit merkkijonona (L kirjain, C vihje, B kuva-alue, X musta),
+//     a: oikeat kirjaimet L-ruuduille järjestyksessä ('.' = tyhjä),
+//     q: vihjeet C-ruuduille järjestyksessä [[teksti, suunta], ...] }
+async function decode(hash) {
+  const m = /^#?1\.([A-Za-z0-9_-]+)$/.exec(hash);
+  if (!m) throw new Error('Linkki on vajaa tai väärää muotoa.');
+  const b64 = m[1].replace(/-/g, '+').replace(/_/g, '/');
+  const bytes = Uint8Array.from(atob(b64 + '='.repeat((4 - b64.length % 4) % 4)), ch => ch.charCodeAt(0));
+  const stream = new Blob([bytes]).stream().pipeThrough(new DecompressionStream('deflate-raw'));
+  const d = JSON.parse(await new Response(stream).text());
+  // Rakennetaan ruututaulukko samaan muotoon kuin Ristikkopajassa
+  const cells = [], letters = [...d.a];
+  let li = 0, qi = 0;
+  for (const t of d.t) {
+    if (t === 'L') { const ch = letters[li++]; cells.push({ t, ch: ch === '.' ? '' : ch }); }
+    else if (t === 'C') cells.push({ t, clues: (d.q[qi++] || []).map(([text, dir]) => ({ text, dir })) });
+    else cells.push({ t });
+  }
+  return { name: d.n || 'Ristikko', cols: d.w, rows: d.h, spread: !!d.s, cells };
+}
+
+// ---------- 2. Ristikon rakenne ----------
+// Nuolten suunnat: sr/sc = ensimmäisen kirjaimen siirtymä vihjeruudusta, dr/dc = kulkusuunta
+const DIRS = {
+  R:  { sr:0, sc:1, dr:0, dc:1 },   // oikealle
+  D:  { sr:1, sc:0, dr:1, dc:0 },   // alas
+  BR: { sr:1, sc:0, dr:0, dc:1 },   // alta, sitten oikealle
+  RD: { sr:0, sc:1, dr:1, dc:0 },   // viereltä, sitten alas
+};
+const ACROSS = ['R', 'BR'];         // vaakasuuntaiset vastaukset
+
+let P = null;                        // ristikko
+let words = [];                      // kaikki sanat: { r, c, i, n, clue, cells:[[r,c]...] }
+let guess = {};                      // ratkojan kirjaimet, avain "r,c"
+let sel = { r: -1, c: -1 }, across = true;
+let marks = {};                      // "bad" (väärin) tai "shown" (näytetty)
+let storeKey = '';
+
+const inGrid = (r, c) => r >= 0 && c >= 0 && r < P.rows && c < P.cols;
+const cellAt = (r, c) => P.cells[r * P.cols + c];
+const isL = (r, c) => inGrid(r, c) && cellAt(r, c).t === 'L';
+
+function buildWords() {
+  words = [];
+  for (let r = 0; r < P.rows; r++) for (let c = 0; c < P.cols; c++) {
+    const cell = cellAt(r, c);
+    if (cell.t !== 'C') continue;
+    cell.clues.forEach((clue, i) => {
+      const d = DIRS[clue.dir], cells = [];
+      if (!d) return;
+      let rr = r + d.sr, cc = c + d.sc;
+      while (isL(rr, cc)) { cells.push([rr, cc]); rr += d.dr; cc += d.dc; }
+      if (cells.length) words.push({ r, c, i, n: cell.clues.length, clue, cells });
+    });
+  }
+}
+
+// Sana, johon ruutu kuuluu valitussa suunnassa (tai toisessa, jos valitussa ei ole)
+function wordAt(r, c, wantAcross) {
+  const mine = words.filter(w => w.cells.some(([a, b]) => a === r && b === c));
+  return mine.find(w => ACROSS.includes(w.clue.dir) === wantAcross) || null;
+}
+function currentWord() {
+  if (!isL(sel.r, sel.c)) return null;
+  let w = wordAt(sel.r, sel.c, across);
+  if (!w) { w = wordAt(sel.r, sel.c, !across); if (w) across = !across; }
+  return w;
+}
+
+// ---------- 3. Tavutus (sama sääntö kuin Ristikkopajassa) ----------
+const VOW = 'aeiouyäöå';
+const DIPH = new Set(['ai','ei','oi','ui','yi','äi','öi','au','eu','ou','iu','ey','äy','öy','ie','uo','yö',
+  'aa','ee','ii','oo','uu','yy','ää','öö']);
+function hyphPoints(word) {
+  const s = word.toLowerCase(), isV = ch => VOW.includes(ch), cuts = [];
+  for (let i = 1; i < s.length; i++) {
+    const a = s[i - 1], b = s[i];
+    if (!isV(b) && i + 1 < s.length && isV(s[i + 1]) && [...s.slice(0, i)].some(isV)) cuts.push(i);
+    else if (isV(a) && isV(b) && (!DIPH.has(a + b) || (i >= 2 && isV(s[i - 2]) && DIPH.has(s[i - 2] + a)))) cuts.push(i);
+  }
+  return cuts.filter(i => i >= 2 && s.length - i >= 2);
+}
+const softHyph = text => text.replace(/[A-Za-zÅÄÖåäöÉé]{4,}/g, w => {
+  let out = '', prev = 0;
+  for (const i of hyphPoints(w)) { out += w.slice(prev, i) + '­'; prev = i; }
+  return out + w.slice(prev);
+});
+const esc = s => String(s).replace(/[&<>"]/g, ch => ({ '&':'&amp;', '<':'&lt;', '>':'&gt;', '"':'&quot;' }[ch]));
+
+// ---------- 4. Piirtäminen ----------
+// Nuolen muoto ruudun sisällä, koordinaatit 0..1 (sama kuin Ristikkopajassa)
+function arrowGeo(dir, slot, n) {
+  const s = 0.1;
+  if (dir === 'R') { const y = n > 1 ? (slot ? 0.75 : 0.25) : 0.5;
+    return { l:[], t:[[0, y - s * .8], [s * 1.2, y], [0, y + s * .8]] }; }
+  if (dir === 'D') { const x = 0.5;
+    return { l:[], t:[[x - s * .8, 0], [x, s * 1.2], [x + s * .8, 0]] }; }
+  if (dir === 'BR') { const x = 0.18, y = 0.22;
+    return { l:[[x, 0, x, y], [x, y, 0.28, y]], t:[[0.28, y - s * .7], [0.28 + s * 1.1, y], [0.28, y + s * .7]] }; }
+  const y = n > 1 && slot ? 0.62 : 0.18, x = 0.22;
+  return { l:[[0, y, x, y], [x, y, x, y + 0.1]], t:[[x - s * .7, y + 0.1], [x, y + 0.1 + s * 1.1], [x + s * .7, y + 0.1]] };
+}
+function arrowSvg(g) {
+  const lines = g.l.map(a => `<line x1="${a[0]}" y1="${a[1]}" x2="${a[2]}" y2="${a[3]}"/>`).join('');
+  return lines + `<polygon points="${g.t.map(p => p.join(',')).join(' ')}"/>`;
+}
+
+// Ruudun koko: mahdutetaan näytön leveyteen, mutta ei alle 30 px (silloin ruudukkoa vieritetään)
+function cellSize() {
+  const avail = Math.min(window.innerWidth, 1400) - 40;
+  return Math.max(30, Math.min(64, Math.floor(avail / P.cols) - 1));
+}
+
+function render() {
+  const grid = $('#grid'), cs = cellSize();
+  grid.style.setProperty('--cs', cs + 'px');
+  grid.style.gridTemplateColumns = `repeat(${P.cols}, var(--cs))`;
+  const arrows = {};
+  for (const w of words) {
+    const d = DIRS[w.clue.dir], key = (w.r + d.sr) + ',' + (w.c + d.sc);
+    (arrows[key] = arrows[key] || []).push(arrowSvg(arrowGeo(w.clue.dir, w.i, w.n)));
+  }
+  const cw = currentWord(), hl = new Set();
+  if (cw) { hl.add(cw.r + ',' + cw.c); cw.cells.forEach(([r, c]) => hl.add(r + ',' + c)); }
+  let html = '';
+  for (let r = 0; r < P.rows; r++) for (let c = 0; c < P.cols; c++) {
+    const cell = cellAt(r, c), key = r + ',' + c;
+    let cls = 'cell ' + cell.t, inner = '';
+    if (hl.has(key)) cls += ' hl';
+    if (r === sel.r && c === sel.c) cls += ' sel';
+    if (marks[key]) cls += ' ' + marks[key];
+    if (cell.t === 'L') inner = `<span class="ch">${esc(guess[key] || '')}</span>`;
+    if (cell.t === 'C') inner = cell.clues.map(q => `<div class="q">${esc(softHyph(q.text))}</div>`).join('');
+    if (arrows[key]) inner += `<svg class="arr" viewBox="0 0 1 1" fill="#16181d" stroke="#16181d" stroke-width=".035">${arrows[key].join('')}</svg>`;
+    html += `<div class="${cls}" data-r="${r}" data-c="${c}">${inner}</div>`;
+  }
+  // Aukeaman taiteviiva keskelle
+  if (P.spread) html += `<div class="foldline" style="left:${Math.floor(P.cols / 2) * (cs + 1) - 1}px"></div>`;
+  grid.innerHTML = html;
+  fitClueText(cs);
+  $('#current').textContent = cw ? (cw.clue.text || '(ei vihjettä)') + ` · ${cw.cells.length} kirjainta` : 'Valitse ruutu.';
+}
+
+// Pienennetään vihjetekstiä, kunnes se mahtuu ruutuun
+function fitClueText(cs) {
+  for (const el of document.querySelectorAll('#grid .q')) {
+    let fs = Math.min(15, cs * 0.3);
+    el.style.fontSize = fs + 'px';
+    while (fs > 5 && (el.scrollHeight > el.clientHeight + 1 || el.scrollWidth > el.clientWidth + 1)) {
+      fs -= 0.5; el.style.fontSize = fs + 'px';
+    }
+  }
+}
+
+// ---------- 5. Kirjoittaminen ----------
+function select(r, c) {
+  if (!isL(r, c)) return;
+  if (r === sel.r && c === sel.c) across = !across;   // toinen napautus vaihtaa suunnan
+  sel = { r, c };
+  render();
+  $('#kbd').focus({ preventScroll: true });            // avaa puhelimen näppäimistön
+}
+
+// Siirrytään sanan seuraavaan (step=1) tai edelliseen (step=-1) ruutuun
+function move(step) {
+  const w = currentWord(); if (!w) return;
+  const i = w.cells.findIndex(([r, c]) => r === sel.r && c === sel.c);
+  const next = w.cells[i + step];
+  if (next) sel = { r: next[0], c: next[1] };
+}
+
+function typeLetter(ch) {
+  if (!isL(sel.r, sel.c)) return;
+  const key = sel.r + ',' + sel.c;
+  guess[key] = ch.toUpperCase();
+  delete marks[key];
+  move(1); save(); render(); checkDone();
+}
+function erase() {
+  const key = sel.r + ',' + sel.c;
+  if (guess[key]) { delete guess[key]; delete marks[key]; }
+  else { move(-1); delete guess[sel.r + ',' + sel.c]; }
+  save(); render();
+}
+
+// Nuolinäppäimet siirtävät ruudusta toiseen ohi vihjeruutujen
+function arrowKey(dr, dc) {
+  across = dc !== 0;
+  let r = sel.r + dr, c = sel.c + dc;
+  while (inGrid(r, c) && !isL(r, c)) { r += dr; c += dc; }
+  if (isL(r, c)) sel = { r, c };
+  render();
+}
+
+$('#grid').addEventListener('click', e => {
+  const el = e.target.closest('.cell'); if (!el) return;
+  const r = +el.dataset.r, c = +el.dataset.c, cell = cellAt(r, c);
+  // Vihjeruudun napautus valitsee sen ensimmäisen sanan alun
+  if (cell.t === 'C') {
+    const w = words.find(w => w.r === r && w.c === c);
+    if (w) { across = ACROSS.includes(w.clue.dir); sel = { r: w.cells[0][0], c: w.cells[0][1] }; render(); $('#kbd').focus({ preventScroll: true }); }
+    return;
+  }
+  select(r, c);
+});
+
+// Piilotettu kenttä vastaanottaa kirjaimet (toimii sekä fyysisellä että puhelimen näppäimistöllä)
+$('#kbd').addEventListener('input', e => {
+  const v = e.target.value; e.target.value = '';
+  const ch = [...v].filter(x => /\p{L}/u.test(x)).pop();
+  if (ch) typeLetter(ch);
+});
+$('#kbd').addEventListener('keydown', e => {
+  const k = e.key;
+  if (k === 'Backspace') { e.preventDefault(); erase(); }
+  else if (k === 'ArrowLeft') { e.preventDefault(); arrowKey(0, -1); }
+  else if (k === 'ArrowRight') { e.preventDefault(); arrowKey(0, 1); }
+  else if (k === 'ArrowUp') { e.preventDefault(); arrowKey(-1, 0); }
+  else if (k === 'ArrowDown') { e.preventDefault(); arrowKey(1, 0); }
+  else if (k === ' ' || k === 'Enter') { e.preventDefault(); across = !across; render(); }
+});
+
+// Jos kirjoituskenttä ei ole valittuna (esim. painikkeen jälkeen), otetaan kirjaimet silti vastaan
+document.addEventListener('keydown', e => {
+  if (document.activeElement === $('#kbd') || e.ctrlKey || e.metaKey || e.altKey) return;
+  if (e.key.length === 1 && /\p{L}/u.test(e.key)) { e.preventDefault(); typeLetter(e.key); }
+});
+
+// ---------- 6. Tarkistus ja ratkaisu ----------
+const letterCells = () => { const out = []; for (let r = 0; r < P.rows; r++) for (let c = 0; c < P.cols; c++) if (isL(r, c)) out.push([r, c]); return out; };
+const answer = (r, c) => (cellAt(r, c).ch || '').toUpperCase();
+
+function msg(text, ok) { const m = $('#msg'); m.textContent = text; m.className = ok ? 'ok' : ''; }
+
+$('#bcheck').onclick = () => {
+  let bad = 0, empty = 0;
+  for (const [r, c] of letterCells()) {
+    const key = r + ',' + c, g = guess[key], a = answer(r, c);
+    if (!g) { empty++; continue; }
+    if (a && g !== a) { marks[key] = 'bad'; bad++; }
+  }
+  render();
+  msg(bad ? `${bad} väärää kirjainta merkitty punaisella.` : empty ? `Ei virheitä. ${empty} ruutua vielä tyhjänä.` : 'Kaikki oikein!', !bad && !empty);
+};
+
+$('#bword').onclick = () => {
+  const w = currentWord(); if (!w) return msg('Valitse ensin ruutu.');
+  for (const [r, c] of w.cells) { const key = r + ',' + c; if (answer(r, c) && guess[key] !== answer(r, c)) { guess[key] = answer(r, c); marks[key] = 'shown'; } }
+  save(); render(); checkDone();
+};
+
+// Koko ratkaisun näyttäminen kysyy varmistuksen toisella painalluksella (ei selaimen ponnahdusikkunaa)
+let revealArmed = null;
+$('#breveal').onclick = e => {
+  const b = e.currentTarget;
+  if (!revealArmed) {
+    b.textContent = 'Varmasti? Paina uudelleen';
+    revealArmed = setTimeout(() => { b.textContent = 'Näytä ratkaisu'; revealArmed = null; }, 3000);
+    return;
+  }
+  clearTimeout(revealArmed); revealArmed = null; b.textContent = 'Näytä ratkaisu';
+  for (const [r, c] of letterCells()) { const key = r + ',' + c; if (answer(r, c) && guess[key] !== answer(r, c)) { guess[key] = answer(r, c); marks[key] = 'shown'; } }
+  save(); render(); msg('Ratkaisu näytetty. Siniset kirjaimet olivat puuttuvia tai vääriä.');
+};
+
+let clearArmed = null;
+$('#bclear').onclick = e => {
+  const b = e.currentTarget;
+  if (!clearArmed) {
+    b.textContent = 'Tyhjennetäänkö kaikki?';
+    clearArmed = setTimeout(() => { b.textContent = 'Tyhjennä'; clearArmed = null; }, 3000);
+    return;
+  }
+  clearTimeout(clearArmed); clearArmed = null; b.textContent = 'Tyhjennä';
+  guess = {}; marks = {}; save(); render(); msg('');
+};
+
+function checkDone() {
+  const all = letterCells();
+  if (all.every(([r, c]) => !answer(r, c) || guess[r + ',' + c] === answer(r, c)) && all.some(([r, c]) => guess[r + ',' + c]))
+    msg('Valmis! Kaikki kirjaimet ovat oikein.', true);
+}
+
+// ---------- 7. Edistymisen tallennus ----------
+// Tallennetaan ratkojan omaan selaimeen, avaimena linkin sisällöstä laskettu tiiviste,
+// jotta eri ristikoiden kirjaimet eivät sekoitu.
+function hashStr(s) { let h = 0; for (let i = 0; i < s.length; i++) h = (h * 31 + s.charCodeAt(i)) | 0; return (h >>> 0).toString(36); }
+function save() { try { localStorage.setItem(storeKey, JSON.stringify({ guess, marks })); } catch {} }
+function load() { try { const d = JSON.parse(localStorage.getItem(storeKey) || 'null'); if (d) { guess = d.guess || {}; marks = d.marks || {}; } } catch {} }
+
+// ---------- 8. Käynnistys ----------
+async function start() {
+  try {
+    P = await decode(location.hash);
+  } catch (err) {
+    document.body.innerHTML = `<div class="empty"><h1>Ristikkoa ei löytynyt</h1>
+      <p>Avaa sivu Ristikkopajasta jaetulla linkillä. Linkin pitää sisältää koko #-osa.</p>
+      <p class="mute">${esc(err.message || err)}</p></div>`;
+    return;
+  }
+  storeKey = 'ratkaise-' + hashStr(location.hash);
+  document.title = P.name;
+  $('#title').textContent = P.name;
+  buildWords();
+  load();
+  // Valitaan alkuun ensimmäinen sana
+  if (words[0]) { across = ACROSS.includes(words[0].clue.dir); sel = { r: words[0].cells[0][0], c: words[0].cells[0][1] }; }
+  render();
+}
+window.addEventListener('resize', () => P && render());
+window.addEventListener('hashchange', () => location.reload());
+start();
+</script>
+</body>
+</html>
