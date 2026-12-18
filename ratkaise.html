@@ -53,6 +53,10 @@ h1{font-size:1.3rem;margin:0}
   font-family:"Barlow Condensed",system-ui,sans-serif;font-weight:500;line-height:1.05;overflow:hidden;hyphens:manual}
 .q + .q{border-top:1px solid #16181d}
 .arr{position:absolute;inset:0;width:100%;height:100%;pointer-events:none}
+/* Kuvat: teemakuva kuva-alueen päällä, kuvavihjeen kuva täyttää vihjeen */
+.areaimg{position:absolute;object-fit:cover;pointer-events:none}
+.q.img{padding:0}
+.q.img img{width:100%;height:100%;object-fit:cover;display:block}
 .foldline{position:absolute;top:0;bottom:0;border-left:2px dashed #16181d;pointer-events:none}
 .bar{display:flex;flex-wrap:wrap;gap:8px;justify-content:center;padding:8px 16px 24px}
 button{font:inherit;font-weight:600;min-height:44px;padding:0 16px;border-radius:8px;border:1px solid var(--line);background:var(--panel);color:var(--ink);cursor:pointer}
@@ -91,11 +95,24 @@ const $ = s => document.querySelector(s);
 //   { n: nimi, w: sarakkeet, h: rivit, s: aukeama?,
 //     t: ruutujen tyypit merkkijonona (L kirjain, C vihje, B kuva-alue, X musta),
 //     a: oikeat kirjaimet L-ruuduille järjestyksessä ('.' = tyhjä),
-//     q: vihjeet C-ruuduille järjestyksessä [[teksti, suunta], ...] }
+//     q: vihjeet C-ruuduille järjestyksessä [[teksti, suunta], ...]
+//        kuvavihje: [teksti, suunta, kuvan numero] (-1 = ei kuvaa),
+//     b: teemakuvan numero }
+// Muoto 2 (kuvien kanssa): #2.<ristikko>.<kuva0>.<kuva1>…, kuvat JPEG-tavuina base64url-muodossa.
+// Lyhyt linkki #r=<koodi>: ristikko luetaan tiedostosta jaetut/<koodi>.txt
+async function resolveHash(hash) {
+  const m = /^#r=([a-z0-9]{4,32})$/.exec(hash);
+  if (!m) return hash;
+  const res = await fetch('jaetut/' + m[1] + '.txt', { cache:'no-cache' });
+  if (!res.ok) throw new Error('Jaettua ristikkoa ei löytynyt. Se on ehkä poistettu, tai sitä ei ole vielä ladattu (odota minuutti).');
+  return '#' + (await res.text()).trim();
+}
 async function decode(hash) {
-  const m = /^#?1\.([A-Za-z0-9_-]+)$/.exec(hash);
+  const m = /^#?([12])\.([A-Za-z0-9_-]+)((?:\.[A-Za-z0-9_-]*)*)$/.exec(hash);
   if (!m) throw new Error('Linkki on vajaa tai väärää muotoa.');
-  const b64 = m[1].replace(/-/g, '+').replace(/_/g, '/');
+  // Kuvat data-osoitteiksi (vain base64-merkkejä, joten turvallisia)
+  const imgs = m[3].split('.').slice(1).map(x => 'data:image/jpeg;base64,' + x.replace(/-/g, '+').replace(/_/g, '/'));
+  const b64 = m[2].replace(/-/g, '+').replace(/_/g, '/');
   const bytes = Uint8Array.from(atob(b64 + '='.repeat((4 - b64.length % 4) % 4)), ch => ch.charCodeAt(0));
   const stream = new Blob([bytes]).stream().pipeThrough(new DecompressionStream('deflate-raw'));
   const d = JSON.parse(await new Response(stream).text());
@@ -104,10 +121,12 @@ async function decode(hash) {
   let li = 0, qi = 0;
   for (const t of d.t) {
     if (t === 'L') { const ch = letters[li++]; cells.push({ t, ch: ch === '.' ? '' : ch }); }
-    else if (t === 'C') cells.push({ t, clues: (d.q[qi++] || []).map(([text, dir]) => ({ text, dir })) });
+    else if (t === 'C') cells.push({ t, clues: (d.q[qi++] || []).map(([text, dir, pic]) =>
+      ({ text, dir, img: Number.isInteger(pic) && pic >= 0 ? imgs[pic] || '' : '' })) });
     else cells.push({ t });
   }
-  return { name: d.n || 'Ristikko', cols: d.w, rows: d.h, spread: !!d.s, cells };
+  return { name: d.n || 'Ristikko', cols: d.w, rows: d.h, spread: !!d.s, cells,
+    areaImg: Number.isInteger(d.b) ? imgs[d.b] || '' : '' };
 }
 
 // ---------- 2. Ristikon rakenne ----------
@@ -221,15 +240,35 @@ function render() {
     if (r === sel.r && c === sel.c) cls += ' sel';
     if (marks[key]) cls += ' ' + marks[key];
     if (cell.t === 'L') inner = `<span class="ch">${esc(guess[key] || '')}</span>`;
-    if (cell.t === 'C') inner = cell.clues.map(q => `<div class="q">${esc(softHyph(q.text))}</div>`).join('');
+    if (cell.t === 'C') inner = cell.clues.map(q => q.img
+      ? `<div class="q img"><img src="${esc(q.img)}" alt="kuvavihje"></div>`
+      : `<div class="q">${esc(softHyph(q.text))}</div>`).join('');
     if (arrows[key]) inner += `<svg class="arr" viewBox="0 0 1 1" fill="#16181d" stroke="#16181d" stroke-width=".035">${arrows[key].join('')}</svg>`;
     html += `<div class="${cls}" data-r="${r}" data-c="${c}">${inner}</div>`;
   }
   // Aukeaman taiteviiva keskelle
   if (P.spread) html += `<div class="foldline" style="left:${Math.floor(P.cols / 2) * (cs + 1) - 1}px"></div>`;
   grid.innerHTML = html;
+  placeAreaImg(grid);
   fitClueText(cs);
-  $('#current').textContent = cw ? (cw.clue.text || '(ei vihjettä)') + ` · ${cw.cells.length} kirjainta` : 'Valitse ruutu.';
+  $('#current').textContent = cw ? (cw.clue.img ? '(kuvavihje)' : cw.clue.text || '(ei vihjettä)') + ` · ${cw.cells.length} kirjainta` : 'Valitse ruutu.';
+}
+
+// Teemakuva kuva-alueen (B-ruudut) ympäröivän laatikon päälle
+function placeAreaImg(grid) {
+  if (!P.areaImg) return;
+  let b = null;
+  for (let r = 0; r < P.rows; r++) for (let c = 0; c < P.cols; c++) if (cellAt(r, c).t === 'B') {
+    if (!b) b = { r1:r, r2:r, c1:c, c2:c };
+    else { b.r1 = Math.min(b.r1, r); b.r2 = Math.max(b.r2, r); b.c1 = Math.min(b.c1, c); b.c2 = Math.max(b.c2, c); }
+  }
+  if (!b) return;
+  const a = grid.querySelector(`[data-r="${b.r1}"][data-c="${b.c1}"]`), z = grid.querySelector(`[data-r="${b.r2}"][data-c="${b.c2}"]`);
+  const img = document.createElement('img');
+  img.className = 'areaimg'; img.alt = 'Teemakuva'; img.src = P.areaImg;
+  Object.assign(img.style, { left:a.offsetLeft + 'px', top:a.offsetTop + 'px',
+    width:(z.offsetLeft + z.offsetWidth - a.offsetLeft) + 'px', height:(z.offsetTop + z.offsetHeight - a.offsetTop) + 'px' });
+  grid.appendChild(img);
 }
 
 // Pienennetään vihjetekstiä, kunnes se mahtuu ruutuun
@@ -382,7 +421,7 @@ function load() { try { const d = JSON.parse(localStorage.getItem(storeKey) || '
 // ---------- 8. Käynnistys ----------
 async function start() {
   try {
-    P = await decode(location.hash);
+    P = await decode(await resolveHash(location.hash));
   } catch (err) {
     document.body.innerHTML = `<div class="empty"><h1>Ristikkoa ei löytynyt</h1>
       <p>Avaa sivu Ristikkopajasta jaetulla linkillä. Linkin pitää sisältää koko #-osa.</p>
